@@ -113,6 +113,17 @@ slow recreation does not block lease renewal. Loop shutdown signals its owned
 sync process group through the timeout monitor. These deadlines cannot repair
 kernel-blocked tasks and do not override the host recovery boundary.
 
+On the Docker fallback owner, the exit DNSBL screen runs after a granted
+renewal and before the sync decision, outside the lifecycle and NAT-PMP locks.
+For a new exit address or a due recheck it runs one lookup of at most 4 seconds
+(a second, control lookup when the exit is listed); otherwise it does nothing.
+A rotation's `mark-bad` (at most 7 seconds) starts only while the lease leaves
+at least 8 seconds before the next renewal must start. A rotation that changes
+server discards the lease, so the next renewal requests a port immediately. A
+rotation's reselection runs inside the loop, so one that keeps the tunnel but
+outlasts the lease (it normally takes seconds) can cost the port. See
+the [exit-IP DNSBL screen](server-pool-selection.md#exit-ip-dnsbl-screen-docker-fallback-owner).
+
 The allocator queues `systemctl --no-block start` and requires both an active
 producer and a fresh lease before syncing. Lock acquisition, startup, polling,
 diagnostics, and sync share `ALLOCATION_TIMEOUT_SECONDS` (default and maximum
@@ -180,7 +191,7 @@ Web UI ports, bind IPs, and interfaces are in the
 1. `proton-wg@<instance>` establishes that instance's tunnel.
 2. `proton-port-forward@<instance>` requests or refreshes a NAT-PMP lease through that instance's derived gateway.
 3. The port-forward loop atomically publishes the validated lease and freshness metadata in `/run/proton/<instance>`.
-4. It starts at most one bounded `proton-qbittorrent-sync-safe.sh <instance>` child while renewal continues independently: immediately on a port change, after a failed sync once its retry backoff has elapsed, and otherwise every `QBT_SYNC_DRIFT_INTERVAL_SECONDS`.
+4. It starts at most one bounded `proton-qbittorrent-sync-safe.sh <instance>` child while renewal continues independently: immediately on a port change, after a failed sync once its retry backoff has elapsed, and otherwise every `QBT_SYNC_DRIFT_INTERVAL_SECONDS`. On the Docker fallback owner, a new or rechecked exit address is screened against DroneBL first; when the pool and rotation budget allow, a listed exit's server is replaced and its lease is dropped instead of synced, so the new server's exit is screened before its port is synced (a rotation deferred for more than 2 renewals syncs the listed port first); otherwise the exit is kept with a warning and its port is synced ([exit-IP DNSBL screen](server-pool-selection.md#exit-ip-dnsbl-screen-docker-fallback-owner)).
 5. The synchronizer acquires `/run/proton/<instance>/qbt-sync.lock`; ordinary lease sync skips if busy, while forced fleet sync waits and fails on timeout.
 6. It rejects invalid ports, expired leases, and state from a different boot, tunnel address, or generation.
 7. It rejects `QBT_PORT_ENV_FILE` if it points to the Compose project's static `.env`.
@@ -455,7 +466,7 @@ container environment              -> TORRENTING_PORT=54105
 Docker host mapping                -> 10.4.0.2:54105 TCP and UDP
 ```
 
-Only `qbittorrent-sonarr` is recreated. The other four retain their own live ports.
+Only `qbittorrent-sonarr` is recreated. The other four retain their own live ports. A new port can also follow an exit DNSBL rotation on the Docker fallback owner; that likewise recreates only the owner's container.
 
 Their uploads and seeding remain active. Do not trade a one-instance lease update for a fleet-wide pause.
 

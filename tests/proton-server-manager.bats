@@ -486,6 +486,19 @@ EOF
   grep -Fx 'SELECTED_WG_PROFILE=wg-b' "$SERVER_SELECTION_FILE"
 }
 
+@test "select releases every other claim the instance holds" {
+  write_pool_config wg-a host-a
+  write_pool_config wg-b host-b
+  write_pool_config wg-c host-c
+  now="$(date +%s)"
+  # Claims left by failed starts (restored selections) and another instance's claim.
+  printf 'wg-b\t%s\t40001\tstate\nwg-c\t%s\t40002\tstate\nwg-x\t%s\t40003\tlidarr\n' "$now" "$now" "$now" > "$PF_CLAIMS_FILE"
+  run bash ./proton-server-manager.sh select
+  [ "$status" -eq 0 ]
+  grep -Fx 'SELECTED_WG_PROFILE=wg-a' "$SERVER_SELECTION_FILE"
+  [ "$(awk -F '\t' '{print $1 ":" $4}' "$PF_CLAIMS_FILE" | sort | tr '\n' ' ')" = 'wg-a:state wg-x:lidarr ' ]
+}
+
 @test "selector fails closed when flock cannot acquire the shared lock" {
   write_pool_config wg-a host-a
   printf '#!/usr/bin/env bash\nexit 1\n' > "$TMPBIN/flock"
@@ -493,4 +506,112 @@ EOF
   run bash ./proton-server-manager.sh select
   [ "$status" -ne 0 ]
   [ ! -f "$SERVER_SELECTION_FILE" ]
+}
+
+# A fixed epoch for exact cooldown expiries; other date formats pass through.
+pin_clock() {
+  export REAL_DATE
+  REAL_DATE="$(command -v date)"
+  stub_command date 'if [[ "$*" == "+%s" ]]; then echo 1000000; else exec "$REAL_DATE" "$@"; fi'
+}
+
+@test "mark-bad records an explicit cooldown and reason and requests a reselect" {
+  pin_clock
+  stub_systemd_cat '$SELECTOR_LOG'
+  # Production re-sources proton-common.env, which sets the 900-second default.
+  printf 'BAD_SERVER_COOLDOWN=900\n' > "$PROTON_COMMON_ENV_FILE"
+  run env SELECTOR_LOG="$TEST_TMPDIR/selector.log" bash ./proton-server-manager.sh mark-bad wg-a dnsbl-listed 86400
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BAD_SERVER_FILE")" = $'wg-a\t1086400\tdnsbl-listed' ]
+  [ -f "$SERVER_RESELECT_FILE" ]
+  [ "$(stat -c %a "$BAD_SERVER_FILE")" = 600 ]
+  grep -F 'Marked server wg-a bad for 86400s (dnsbl-listed)' "$TEST_TMPDIR/selector.log"
+}
+
+@test "mark-bad without a cooldown keeps BAD_SERVER_COOLDOWN and the current-selection default" {
+  pin_clock
+  run bash ./proton-server-manager.sh mark-bad wg-b manual
+  [ "$status" -eq 0 ]
+  grep -Fx $'wg-b\t1000900\tmanual' "$BAD_SERVER_FILE"
+  printf 'SELECTED_WG_PROFILE=wg-cur\n' > "$SERVER_SELECTION_FILE"
+  run bash ./proton-server-manager.sh mark-bad '' low-throughput-0 ''
+  [ "$status" -eq 0 ]
+  grep -Fx $'wg-cur\t1000900\tlow-throughput-0' "$BAD_SERVER_FILE"
+  run env BAD_SERVER_COOLDOWN=120 bash ./proton-server-manager.sh mark-bad wg-c manual
+  [ "$status" -eq 0 ]
+  grep -Fx $'wg-c\t1000120\tmanual' "$BAD_SERVER_FILE"
+}
+
+@test "mark-bad refuses a malformed cooldown without touching cooldown state" {
+  printf 'wg-b\t9999999999\tmanual\n' > "$BAD_SERVER_FILE"
+  cp "$BAD_SERVER_FILE" "$TEST_TMPDIR/bad-before"
+  for cooldown in 0 -5 08 '60*60' 1.5 1000000 abc; do
+    run bash ./proton-server-manager.sh mark-bad wg-a dnsbl-listed "$cooldown"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"mark-bad cooldown must be 1-999999 seconds"* ]]
+    cmp "$BAD_SERVER_FILE" "$TEST_TMPDIR/bad-before"
+    [ ! -e "$SERVER_RESELECT_FILE" ]
+  done
+}
+
+@test "mark-bad refuses non-ASCII digits in a locale whose regex ranges accept them" {
+  locale_name=""
+  for loc in en_US.UTF-8 C.UTF-8; do
+    if LC_ALL="$loc" bash -c '[[ ８ =~ ^[0-9]$ ]]' 2>/dev/null; then
+      locale_name="$loc"
+      break
+    fi
+  done
+  [[ -n "$locale_name" ]] || skip 'no installed locale lets regex ranges match non-ASCII digits'
+  # No cooldown file yet, so even the cleanup that precedes validation is caught.
+  run env LC_ALL="$locale_name" bash ./proton-server-manager.sh mark-bad wg-a dnsbl-listed ８６４００
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"mark-bad cooldown must be 1-999999 seconds"* ]]
+  [ ! -e "$BAD_SERVER_FILE" ]
+  [ ! -e "$SERVER_RESELECT_FILE" ]
+}
+
+@test "a shorter mark-bad never truncates a longer cooldown but still requests a reselect" {
+  pin_clock
+  stub_systemd_cat '$SELECTOR_LOG'
+  export SELECTOR_LOG="$TEST_TMPDIR/selector.log"
+  printf 'wg-a\t1\t45678\n' > "$PF_CAPABLE_PROFILES_FILE"
+  run bash ./proton-server-manager.sh mark-bad wg-a dnsbl-listed 86400
+  [ "$status" -eq 0 ]
+  rm -f "${SERVER_RESELECT_FILE:?}"
+  run bash ./proton-server-manager.sh mark-bad wg-a port-forward-failures
+  [ "$status" -eq 0 ]
+  [ -f "$SERVER_RESELECT_FILE" ]
+  grep -F 'Kept the longer cooldown of server wg-a (until 1086400); 900s (port-forward-failures) would shorten it' "$SELECTOR_LOG"
+  run bash ./proton-server-manager.sh mark-incapable-attempt wg-a natpmp-timeout
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BAD_SERVER_FILE")" = $'wg-a\t1086400\tdnsbl-listed' ]
+}
+
+@test "a longer mark-bad extends a shorter cooldown and records its reason" {
+  pin_clock
+  printf 'wg-a\t1000900\tport-forward-failures\nwg-b\t1000500\tmanual\n' > "$BAD_SERVER_FILE"
+  run bash ./proton-server-manager.sh mark-bad wg-a dnsbl-listed 86400
+  [ "$status" -eq 0 ]
+  grep -Fx $'wg-a\t1086400\tdnsbl-listed' "$BAD_SERVER_FILE"
+  grep -Fx $'wg-b\t1000500\tmanual' "$BAD_SERVER_FILE"
+  [ "$(grep -c '^wg-a' "$BAD_SERVER_FILE")" -eq 1 ]
+}
+
+@test "selection skips a DNSBL-cooled server while another qualifies and reuses it only as a last resort" {
+  write_pool_config wg-a host-a
+  write_pool_config wg-b host-b
+  printf 'wg-a\t1\t45678\nwg-b\t1\t45679\n' > "$PF_CAPABLE_PROFILES_FILE"
+  run bash ./proton-server-manager.sh mark-bad wg-a dnsbl-listed 86400
+  [ "$status" -eq 0 ]
+  run bash ./proton-server-manager.sh select
+  [ "$status" -eq 0 ]
+  grep -Fx 'SELECTED_WG_PROFILE=wg-b' "$SERVER_SELECTION_FILE"
+  [ ! -e "$SERVER_RESELECT_FILE" ]
+  rm -f "${SERVER_SELECTION_FILE:?}" "${PF_CLAIMS_FILE:?}"
+  mkdir -p "$PROTON_RUNTIME_ROOT/lidarr"
+  printf 'SELECTED_WG_PROFILE=wg-b\n' > "$PROTON_RUNTIME_ROOT/lidarr/current-server.env"
+  run bash ./proton-server-manager.sh select
+  [ "$status" -eq 0 ]
+  grep -Fx 'SELECTED_WG_PROFILE=wg-a' "$SERVER_SELECTION_FILE"
 }

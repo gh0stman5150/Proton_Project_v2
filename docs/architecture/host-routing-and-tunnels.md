@@ -70,9 +70,9 @@ Server selection is described in the [server pool runbook](../runbooks/server-po
 
 ## Runtime State
 
-Per-instance state lives under `/run/proton/<instance>/`, including `proton-port.state`, `qbt-port.cache`, `docker-network-cidr`, `current-server.env`, `reselect-server.flag`, `recovery.lock`, and `qbt-sync.lock`.
+Per-instance state lives under `/run/proton/<instance>/`, including `proton-port.state`, `qbt-port.cache`, `docker-network-cidr`, `current-server.env`, `reselect-server.flag`, `bad-servers.tsv` (this instance's server cooldowns), `exit-dnsbl-rotations.tsv` (the exit DNSBL screen's reselection ledger), `recovery.lock`, and `qbt-sync.lock`.
 
-Host-wide coordination remains under `/run/proton`, including `policy-routing.lock`, `killswitch.lock`, server selection locking, `bad-servers.tsv`, and `pf-incapable-strikes.tsv`. Shared profile capability lists persist under `/etc/proton`. Per-instance runtime paths default under `/run/proton/<instance>`. The loader refuses a per-instance path set directly under `/run/proton` (for example `STATE_DIR=/run/proton` or `STATE_FILE=/run/proton/proton-port.state`) instead of rewriting it; remove the key or set an instance path.
+Host-wide coordination remains under `/run/proton`, including `policy-routing.lock`, `killswitch.lock`, server selection locking, and `pf-incapable-strikes.tsv`. Shared profile capability lists persist under `/etc/proton`. Per-instance runtime paths default under `/run/proton/<instance>`. The loader refuses a per-instance path set directly under `/run/proton` (for example `STATE_DIR=/run/proton` or `STATE_FILE=/run/proton/proton-port.state`) instead of rewriting it; remove the key or set an instance path.
 
 Do not store live state files in the repository.
 
@@ -109,6 +109,8 @@ caches on every tunnel start and stop.
 
 `WG_EXPECTED_DNS` is the tunnel DNS the selector expects in pool profiles: `10.2.0.1` by default, and the template adds Proton's IPv6 resolver (`10.2.0.1,2a07:b944::2:1`); the IPv6 entry is compared only when WireGuard IPv6 is enabled. The host's own systemd-resolved global and fallback servers (`9.9.9.9` and `1.1.1.1` on this host, configured outside this repository) are neither set nor checked here and are not substitutes for the tunnel DNS.
 
+The Docker fallback owner's exit DNSBL lookup is host-originated DNS that deliberately bypasses systemd-resolved. It goes only to that instance's `NATPMP_GATEWAY` (`10.<subnet>.0.1`) over the existing host route on `pv<instance>`, sourced from the tunnel address, and only after `ip -4 route get` confirms that route, so the home path never sees the exit address. The kill switch filters only forwarded traffic and does not affect this lookup; container DNS is unchanged. See the [exit-IP DNSBL screen](../runbooks/server-pool-selection.md#exit-ip-dnsbl-screen-docker-fallback-owner).
+
 Do not assume DNS is correct only because WireGuard profile DNS values exist. Verify DNS behavior for:
 
 1. host resolver configuration
@@ -126,6 +128,8 @@ Docker hosted application traffic must be constrained by the host level WireGuar
 Do not treat Docker egress control as optional or external to the repository architecture.
 
 VPN bound containers must not be able to reach WAN directly outside the intended WireGuard path.
+
+Ordinary (non-qBittorrent) containers egress through `DOCKER_FALLBACK_INSTANCE`'s tunnel, so its public exit address is their shared identity. That exit is screened against DroneBL and a listed server is replaced when the pool and rotation budget allow; see the [decision](../decisions.md#the-docker-fallback-owners-exit-is-screened-against-dronebl) and the [server pool runbook](../runbooks/server-pool-selection.md#exit-ip-dnsbl-screen-docker-fallback-owner).
 
 ## Healthcheck
 

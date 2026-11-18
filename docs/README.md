@@ -39,7 +39,7 @@ not operating guidance.
 | [Fleet change runbook](runbooks/qbittorrent-fleet-changes.md) | changing Compose, image, init hooks, orchestration code, routing, storage policy, or common qBittorrent settings |
 | [Wedge recovery runbook](runbooks/qbittorrent-wedge-recovery.md) | a qBittorrent container is unhealthy, cannot stop, contains a zombie, or has a task in kernel `D` state |
 | [Host routing, tunnels, and runtime state](architecture/host-routing-and-tunnels.md) | tunnel isolation, WireGuard defaults, runtime state, DNS/egress policy, healthcheck, watcher, installer behavior |
-| [Server pool runbook](runbooks/server-pool-selection.md) | latency selection, port-forward capability learning, quarantine, selector helpers |
+| [Server pool runbook](runbooks/server-pool-selection.md) | latency selection, port-forward capability learning, quarantine, per-instance cooldowns, exit-IP DNSBL screening, selector helpers |
 | [IPv6 rollout runbook](runbooks/ipv6-rollout.md) | IPv6 snapshot, canary, rollback, and Docker dual-stack prerequisites |
 | [Host verification runbook](runbooks/host-verification.md) | routing, firewall, DNS, and leak checks; watcher enablement |
 | [2026-08-14 Sonarr incident report](incidents/2026-08-14-qbittorrent-sonarr-cifs-netfs-wedge.md) | reviewing the evidence, timeline, root-cause assessment, impact, and corrective actions for this incident |

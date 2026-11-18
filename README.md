@@ -93,7 +93,7 @@ This repository directly manages Proton routing and port synchronization for the
 
 ## Requirements and Prerequisites
 
-This deployment targets a Debian/Ubuntu Linux host with systemd, root administration, Docker Engine and the Compose plugin, WireGuard tools, iproute2, NAT-PMP (`natpmpc`), curl, flock, and the selected firewall backend. The NAS readiness gate also requires `nc`. ShellCheck, shfmt, Git, and Bats are development tools; there is no application build or PowerShell runtime.
+This deployment targets a Debian/Ubuntu Linux host with systemd, root administration, Docker Engine and the Compose plugin, WireGuard tools, iproute2, NAT-PMP (`natpmpc`), curl, flock, and the selected firewall backend. The NAS readiness gate also requires `nc`. The Docker fallback owner's exit DNSBL screen uses `dig` (package `bind9-dnsutils`) when present; without it the screen logs one warning and stays off. ShellCheck, shfmt, Git, and Bats are development tools; there is no application build or PowerShell runtime.
 
 Before first activation, provide independent port-forward-capable WireGuard identities, the external `starr_network`, writable NAS mounts, and the five Compose projects and qBittorrent config directories. The installer installs common Compose policy and examples; it does not provision the NAS, Docker network, or all five project wrappers. See the [fleet contract](docs/architecture/qbittorrent-fleet-contract.md) for the required shape. If the qBittorrent containers have been removed, use the installed [fleet recreate bootstrap](docs/runbooks/qbittorrent-port-sync.md#recreating-a-fleet-whose-containers-were-removed); do not use `docker run` or bare `docker compose up`.
 
@@ -166,9 +166,9 @@ Do not use a Prowlarr-only redeploy sequence as a fleet upgrade. Follow the [fle
 
 ## Runtime State
 
-Per-instance state lives under `/run/proton/<instance>/`, including `proton-port.state`, `qbt-port.cache`, `docker-network-cidr`, `current-server.env`, `reselect-server.flag`, `recovery.lock`, and `qbt-sync.lock`.
+Per-instance state lives under `/run/proton/<instance>/`, including `proton-port.state`, `qbt-port.cache`, `docker-network-cidr`, `current-server.env`, `reselect-server.flag`, `bad-servers.tsv` (this instance's server cooldowns), `exit-dnsbl-rotations.tsv` (the exit DNSBL screen's reselection ledger), `recovery.lock`, and `qbt-sync.lock`.
 
-Host-wide coordination remains under `/run/proton`, including `policy-routing.lock`, `killswitch.lock`, server selection locking, `bad-servers.tsv`, and `pf-incapable-strikes.tsv`. Shared profile capability lists persist under `/etc/proton`. Per-instance runtime paths default under `/run/proton/<instance>`. The loader refuses a per-instance path set directly under `/run/proton` (for example `STATE_DIR=/run/proton` or `STATE_FILE=/run/proton/proton-port.state`) instead of rewriting it; remove the key or set an instance path.
+Host-wide coordination remains under `/run/proton`, including `policy-routing.lock`, `killswitch.lock`, server selection locking, and `pf-incapable-strikes.tsv`. Shared profile capability lists persist under `/etc/proton`. Per-instance runtime paths default under `/run/proton/<instance>`. The loader refuses a per-instance path set directly under `/run/proton` (for example `STATE_DIR=/run/proton` or `STATE_FILE=/run/proton/proton-port.state`) instead of rewriting it; remove the key or set an instance path.
 
 Do not store live state files in the repository.
 
@@ -189,7 +189,7 @@ state errors abort publication, and failed firewall inspection is not absence.
 
 If `/etc/wireguard/proton-pool` contains one or more `*.conf` files, the active path treats that directory as a rotation pool. Reconnect or bad node recovery may select the lowest latency candidate by probing the endpoint IP from each config.
 
-The selector stores the active choice in `/run/proton/<instance>/current-server.env` and tracks cooldowns in `/run/proton/bad-servers.tsv`. It uses hysteresis so the current server is kept unless a replacement is meaningfully better or the current server is degraded.
+The selector stores the active choice in `/run/proton/<instance>/current-server.env` and tracks that instance's cooldowns in `/run/proton/<instance>/bad-servers.tsv`; a later `mark-bad` never shortens a longer cooldown. It uses hysteresis so the current server is kept unless a replacement is meaningfully better or the current server is degraded.
 
 When `PORT_FORWARD_REQUIRED=on`, the pool also learns which profiles have actually returned a Proton forwarded port. Successful profiles are recorded in `PF_CAPABLE_PROFILES_FILE`, failed profiles can be recorded in `PF_INCAPABLE_PROFILES_FILE`, and the selector effectively treats the pool as three categories:
 
@@ -220,7 +220,7 @@ Useful knobs:
 
 1. `WG_POOL_DIR=/etc/wireguard/proton-pool`
 2. `SERVER_POOL_ENABLED=auto` (script default; the shipped `proton-common.env` template sets `on`)
-3. `BAD_SERVER_COOLDOWN=900`
+3. `BAD_SERVER_COOLDOWN=900` (default for `mark-bad` without a duration)
 4. `SERVER_SWITCH_MIN_IMPROVEMENT_MS=10`
 5. `SERVER_SWITCH_DEGRADED_LATENCY_MS=75`
 6. `PING_TIMEOUT_SECONDS=1`
@@ -234,23 +234,22 @@ Useful knobs:
 14. `PF_INCAPABLE_STRIKES_FILE=/run/proton/pf-incapable-strikes.tsv`
 15. `PF_INCAPABLE_STRIKE_THRESHOLD=3`
 16. `PROVEN_TRANSIENT_MAX_KEEPS=5` (set in `proton-port-forward.env`)
+17. `EXIT_DNSBL_*` exit-IP DNSBL screen settings (set in `proton-port-forward.env`); see the [server pool runbook](docs/runbooks/server-pool-selection.md#exit-ip-dnsbl-screen-docker-fallback-owner)
 
-Manual helpers:
+Manual helpers (`select` and `current` are not operator helpers; items 1 to 5 act on the instance named by `STATE_DIR`, as shown; see the [server pool runbook](docs/runbooks/server-pool-selection.md) for which instance to name and for moving an instance off a server):
 
-1. `proton-server-manager.sh select`
-2. `proton-server-manager.sh current`
-3. `proton-server-manager.sh mark-bad <profile> <reason>`
-4. `proton-server-manager.sh show-bad`
-5. `proton-server-manager.sh reset-bad`
-6. `proton-server-manager.sh mark-capable <profile> <port>`
-7. `proton-server-manager.sh mark-incapable <profile> <reason>`
-8. `proton-server-manager.sh mark-incapable-attempt <profile> <reason>`
-9. `proton-server-manager.sh show-capable`
-10. `proton-server-manager.sh show-incapable`
-11. `proton-server-manager.sh show-incapable-strikes`
-12. `proton-server-manager.sh reset-capable`
-13. `proton-server-manager.sh reset-incapable`
-14. `proton-server-manager.sh reset-incapable-strikes`
+1. `sudo env STATE_DIR=/run/proton/<instance> /usr/local/bin/proton/proton-server-manager.sh mark-bad <profile> <reason> [seconds]`
+2. `sudo env STATE_DIR=/run/proton/<instance> /usr/local/bin/proton/proton-server-manager.sh show-bad`
+3. `sudo env STATE_DIR=/run/proton/<instance> /usr/local/bin/proton/proton-server-manager.sh reset-bad`
+4. `sudo env STATE_DIR=/run/proton/<instance> /usr/local/bin/proton/proton-server-manager.sh mark-incapable <profile> <reason>`
+5. `sudo env STATE_DIR=/run/proton/<instance> /usr/local/bin/proton/proton-server-manager.sh mark-incapable-attempt <profile> <reason>`
+6. `sudo /usr/local/bin/proton/proton-server-manager.sh mark-capable <profile> <port>`
+7. `sudo /usr/local/bin/proton/proton-server-manager.sh show-capable`
+8. `sudo /usr/local/bin/proton/proton-server-manager.sh show-incapable`
+9. `sudo /usr/local/bin/proton/proton-server-manager.sh show-incapable-strikes`
+10. `sudo /usr/local/bin/proton/proton-server-manager.sh reset-capable`
+11. `sudo /usr/local/bin/proton/proton-server-manager.sh reset-incapable`
+12. `sudo /usr/local/bin/proton/proton-server-manager.sh reset-incapable-strikes`
 
 Any server rotation logic must preserve the repository routing rules, kill switch behavior, qBittorrent port synchronization, and DNS policy after reconnect.
 
@@ -362,7 +361,7 @@ sudo /usr/local/bin/proton/proton-ipv6-rollout.sh \
 
 This command requires an explicit `KILLSWITCH_BACKEND=nftables`, confirms the tested firewall scripts match their installed copies, validates a canonical ULA `/64`, rejects overlap with host routes or Docker networks, verifies `starr_network` is still IPv4-only, and requires host IPv6 forwarding to remain off. It does not write configuration, enable forwarding, apply nftables, restart services, or modify Docker.
 
-Docker IPv4 and IPv6 fallback routing each have one stable owner so ordinary application traffic cannot change tunnels while a connection is active. `DOCKER_FALLBACK_INSTANCE` names the IPv4 owner and `DOCKER_IPV6_FALLBACK_INSTANCE` names the IPv6-capable owner; both default to `sonarr`. Each qBittorrent container receives a higher-priority per-container source rule for its own instance tunnel. Docker-to-Docker traffic remains in the main table. The network watcher refreshes these rules after container recreation, and WireGuard teardown removes instance-owned rules before flushing the tunnel table.
+Docker IPv4 and IPv6 fallback routing each have one stable owner so ordinary application traffic cannot change tunnels while a connection is active. `DOCKER_FALLBACK_INSTANCE` names the IPv4 owner and `DOCKER_IPV6_FALLBACK_INSTANCE` names the IPv6-capable owner; both default to `sonarr`. The IPv4 owner's public exit is screened against DroneBL, and a listed server is replaced when the pool and rotation budget allow ([server pool runbook](docs/runbooks/server-pool-selection.md#exit-ip-dnsbl-screen-docker-fallback-owner)). Each qBittorrent container receives a higher-priority per-container source rule for its own instance tunnel. Docker-to-Docker traffic remains in the main table. The network watcher refreshes these rules after container recreation, and WireGuard teardown removes instance-owned rules before flushing the tunnel table.
 
 Deploy the inert firewall and routing bundle before a maintenance window with a rollout snapshot followed by the installer; see [IPv6 rollout](docs/runbooks/ipv6-rollout.md).
 

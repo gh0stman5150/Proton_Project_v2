@@ -91,11 +91,43 @@ flock -w "${PROTON_LIFECYCLE_WAIT_SECONDS:-30}" 205
 OLD_RUNTIME_HASH="$(sha256sum "$FILTERED_CONFIG_PATH" 2>/dev/null | awk '{print $1}' || true)"
 LIFECYCLE_CHANGED=0
 PREPARED_CONFIG_DIR=""
+# When this start runs the selector, it first saves the selection it replaces
+# (a copy, or nothing when there was none) and whether a reselect was pending.
+SELECTION_SAVED=0
+SELECTION_SAVED_COPY=""
+SELECTION_RESELECT_WAS_PENDING=0
+
+# A start that fails before changing the tunnel leaves the tunnel as it was:
+# still on the previous server, or absent after a restart's stop. The selection
+# must keep naming the server that tunnel used, and a pending reselect must
+# stay pending so the next start chooses again; otherwise later attribution
+# (mark-capable, mark-bad) would credit a server the tunnel never used. Runs
+# under the lifecycle lock. The selector's next run releases the claim this
+# start took.
+restore_previous_selection() {
+	if [[ -n "$SELECTION_SAVED_COPY" ]]; then
+		mv -f "$SELECTION_SAVED_COPY" "$SERVER_SELECTION_FILE" || return 1
+		SELECTION_SAVED_COPY=""
+	else
+		rm -f "$SERVER_SELECTION_FILE" || return 1
+	fi
+	if ((SELECTION_RESELECT_WAS_PENDING)); then
+		: >"$SERVER_RESELECT_FILE" || return 1
+		chmod 600 "$SERVER_RESELECT_FILE" || return 1
+	fi
+	log "Restored the previous server selection for $INSTANCE because this start failed before changing its tunnel"
+}
+
 cleanup_start() {
 	local result=$?
 	proton_route_lock_release
 	if ((result != 0 && LIFECYCLE_CHANGED)); then
 		PROTON_LIFECYCLE_LOCK_FD=205 timeout --kill-after=5s 55s bash "${SCRIPT_DIR}/proton-wg-down-safe.sh" "$INSTANCE" || log "ERROR: Partial-start cleanup failed for $INSTANCE"
+	elif ((result != 0 && SELECTION_SAVED)); then
+		restore_previous_selection || log "ERROR: Could not restore the previous server selection for $INSTANCE"
+	fi
+	if [[ -n "$SELECTION_SAVED_COPY" ]]; then
+		rm -f "$SELECTION_SAVED_COPY"
 	fi
 	if [[ -n "$PREPARED_CONFIG_DIR" ]]; then
 		rm -f "${PREPARED_CONFIG_DIR}/${WG_PROFILE}.conf"
@@ -142,6 +174,12 @@ load_selected_server() {
 	fi
 
 	if [[ ! -f "$SERVER_SELECTION_FILE" || -f "$SERVER_RESELECT_FILE" ]]; then
+		if [[ -f "$SERVER_RESELECT_FILE" ]]; then SELECTION_RESELECT_WAS_PENDING=1; fi
+		if [[ -f "$SERVER_SELECTION_FILE" ]]; then
+			SELECTION_SAVED_COPY="$(mktemp "${SERVER_SELECTION_FILE}.previous.XXXXXX")"
+			cat "$SERVER_SELECTION_FILE" >"$SELECTION_SAVED_COPY"
+		fi
+		SELECTION_SAVED=1
 		# Run the server manager with the instance STATE_DIR so selection is per-instance.
 		# Prevent the server manager from sourcing the global common env which would
 		# override STATE_DIR by setting PROTON_COMMON_ENV_FILE=/dev/null.
@@ -512,6 +550,9 @@ KEEP_TUNNEL=0
 if [[ "${PROTON_FORCE_RECONNECT:-0}" != 1 && -n "$OLD_RUNTIME_HASH" && "$OLD_RUNTIME_HASH" == "$NEW_RUNTIME_HASH" && -s "${STATE_DIR}/tunnel-generation" ]] &&
 	timeout --kill-after=2s 5s wg show "$VPN_INTERFACE" latest-handshakes 2>/dev/null | awk -v now="$(date +%s)" '$2 > now - 180 && $2 <= now { fresh=1 } END { exit !fresh }'; then
 	KEEP_TUNNEL=1
+	# The selection now names the server this tunnel already runs, so a later
+	# failure must not restore the one it replaced.
+	SELECTION_SAVED=0
 fi
 
 if ((!KEEP_TUNNEL)); then

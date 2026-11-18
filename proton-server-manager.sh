@@ -798,12 +798,17 @@ select_best_server() (
 		"$best_endpoint_port" \
 		"$best_latency_ms"
 
-	# Remove any previous claim held by this instance for a different profile
-	if [[ -n "$current_profile_name" && "$current_profile_name" != "$best_profile" ]]; then
-		if [[ "$(profile_claimed_by "$current_profile_name")" == "$instance_name" ]]; then
-			remove_claim_for_profile "$current_profile_name"
+	# Release every other claim this instance holds. Usually that is only its
+	# previous profile, but a start that failed after selecting restores its
+	# previous selection and leaves the claim that select took behind.
+	local held_profile
+	local -a held_profiles=()
+	mapfile -t held_profiles < <(awk -F '\t' -v instance="$instance_name" '$4 == instance { print $1 }' "$PF_CLAIMS_FILE")
+	for held_profile in "${held_profiles[@]}"; do
+		if [[ -n "$held_profile" && "$held_profile" != "$best_profile" ]]; then
+			remove_claim_for_profile "$held_profile"
 		fi
-	fi
+	done
 
 	rm -f "$SERVER_RESELECT_FILE"
 	log "Selected server $best_profile (${best_endpoint_host}/${best_endpoint_ip}) with latency ${best_latency_ms}ms"
@@ -819,10 +824,24 @@ current_profile() {
 	echo "$WG_PROFILE"
 }
 
+# mark_server_bad [PROFILE] [REASON] [SECONDS]: cools PROFILE (default: the
+# current selection) down for SECONDS (default BAD_SERVER_COOLDOWN) and
+# requests a reselect. A longer active cooldown is kept with its reason, so a
+# later default-length mark never shortens it; the reselect is still requested.
 mark_server_bad() (
 	local profile="${1:-}"
 	local reason="${2:-manual}"
-	local expiry now tmp_file
+	local cooldown="${3:-}"
+	local expiry existing now tmp_file
+
+	# Validate before any side effect: a rejected call writes no state. Explicit
+	# ASCII classes, because UTF-8 regex ranges also match non-ASCII digits.
+	if [[ -n "$cooldown" && ! "$cooldown" =~ ^[123456789][0123456789]{0,5}$ ]]; then
+		echo "ERROR: mark-bad cooldown must be 1-999999 seconds." >&2
+		log "ERROR: mark-bad cooldown must be 1-999999 seconds"
+		exit 1
+	fi
+	cooldown="${cooldown:-$BAD_SERVER_COOLDOWN}"
 
 	cleanup_bad_servers
 
@@ -831,7 +850,14 @@ mark_server_bad() (
 	fi
 
 	now="$(date +%s)"
-	expiry="$((now + BAD_SERVER_COOLDOWN))"
+	expiry="$((now + cooldown))"
+	existing="$(awk -F '\t' -v profile="$profile" '$1 == profile && $2 ~ /^[0-9]+$/ && $2 > max { max = $2 } END { print max + 0 }' "$BAD_SERVER_FILE")"
+	if ((existing >= expiry)); then
+		: >"$SERVER_RESELECT_FILE"
+		chmod 600 "$SERVER_RESELECT_FILE"
+		log "Kept the longer cooldown of server $profile (until $existing); ${cooldown}s ($reason) would shorten it"
+		exit 0
+	fi
 	tmp_file="$(profile_state_tmp_file "$BAD_SERVER_FILE")"
 	trap 'rm -f "$tmp_file"' EXIT
 
@@ -842,7 +868,7 @@ mark_server_bad() (
 	: >"$SERVER_RESELECT_FILE"
 	chmod 600 "$SERVER_RESELECT_FILE"
 
-	log "Marked server $profile bad for ${BAD_SERVER_COOLDOWN}s ($reason)"
+	log "Marked server $profile bad for ${cooldown}s ($reason)"
 )
 
 show_bad_servers() {
@@ -876,7 +902,7 @@ current)
 	fi
 	;;
 mark-bad)
-	mark_server_bad "${2:-}" "${3:-manual}"
+	mark_server_bad "${2:-}" "${3:-manual}" "${4:-}"
 	;;
 show-bad)
 	show_bad_servers
@@ -912,7 +938,7 @@ reset-incapable)
 	reset_profile_state_file "$PF_INCAPABLE_PROFILES_FILE" "port-forward incapable"
 	;;
 *)
-	echo "Usage: $0 {select|current|mark-bad|show-bad|reset-bad|mark-capable|mark-incapable|mark-incapable-attempt|show-capable|show-incapable|show-incapable-strikes|reset-capable|reset-incapable|reset-incapable-strikes}" >&2
+	echo "Usage: $0 {select|current|mark-bad [profile] [reason] [seconds]|show-bad|reset-bad|mark-capable|mark-incapable|mark-incapable-attempt|show-capable|show-incapable|show-incapable-strikes|reset-capable|reset-incapable|reset-incapable-strikes}" >&2
 	exit 1
 	;;
 esac

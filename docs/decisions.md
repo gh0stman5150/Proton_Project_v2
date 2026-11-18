@@ -35,6 +35,10 @@ Evidence: [2026-08-14 incident](incidents/2026-08-14-qbittorrent-sonarr-cifs-net
 IPv4 and IPv6 fallback routes each have one stable owner (`DOCKER_FALLBACK_INSTANCE`, `DOCKER_IPV6_FALLBACK_INSTANCE`, both defaulting to `sonarr`), and each qBittorrent container gets a higher-priority source rule for its own tunnel. This stops ordinary application traffic from switching tunnels mid-connection.
 Evidence: [2026-09-13 incident](incidents/2026-09-13-docker-proton-fallback-route-churn.md).
 
+## The Docker fallback owner's exit is screened against DroneBL
+Ordinary containers share the fallback owner's public exit address, and IRC networks refuse DNSBL-listed addresses (observed 2026-11-17: IRC networks G-lined the shared exit while a pool server's exit was listed on DroneBL as an open proxy). qBittorrent trackers ignore DNSBLs and every rotation recreates a container, so by default only the fallback owner screens its exit and moves off a listed server when the pool allows. Lookups fail open and go only to the owner's tunnel resolver, and a persisted per-instance ledger caps reselections per window. This is a bounded exception to the proven-server rule above, because a listing is not a transient failure.
+Owner: [server pool runbook](runbooks/server-pool-selection.md#exit-ip-dnsbl-screen-docker-fallback-owner).
+
 ## The installer never restarts the kill switch
 `docker.service` requires the kill switch, so restarting it would restart Docker and every container. The installer reloads the unit (or starts it if inactive). It copies files without restarting templated instance chains, so operators roll out sequentially and a pre-existing unhealthy member cannot turn a deploy into a fleet outage. A proposed policy-rule sweep was reverted because it conflicted with rules owned by other services.
 Evidence: [2026-09-23 incident](incidents/2026-09-23-installer-docker-restart-and-rule-sweep.md).

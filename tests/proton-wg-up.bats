@@ -412,3 +412,82 @@ EOF
   [ "$status" -eq 0 ]
   ! grep -q 'unexpected Docker query' "$IP_LOG"
 }
+
+# Pool mode with a selector stub that, like the real one, publishes its pick
+# (SELECT_PROFILE and SELECT_CONFIG, default wg-next) and consumes the pending
+# reselect.
+write_pool_selector() {
+  export SERVER_POOL_ENABLED=on
+  export SERVER_MANAGER_SCRIPT="$TEST_TMPDIR/server-manager.sh"
+  export SERVER_MANAGER_LOG="$TEST_TMPDIR/server-manager.log"
+  cp "$WG_CONFIG" "$TEST_TMPDIR/wg-next.conf"
+  printf 'Endpoint = 198.51.100.20:51820\n' >> "$TEST_TMPDIR/wg-next.conf"
+  cat > "$SERVER_MANAGER_SCRIPT" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SERVER_MANAGER_LOG"
+printf 'SELECTED_WG_PROFILE=%s\nSELECTED_CONFIG=%s\n' "${SELECT_PROFILE:-wg-next}" "${SELECT_CONFIG:-$TEST_TMPDIR/wg-next.conf}" > "$STATE_DIR/current-server.env"
+rm -f "$STATE_DIR/reselect-server.flag"
+EOF
+  chmod +x "$SERVER_MANAGER_SCRIPT"
+}
+
+@test "a start that fails before touching the tunnel restores the previous selection" {
+  write_pool_selector
+  printf 'SELECTED_WG_PROFILE=wg-live\nSELECTED_CONFIG=%s\n' "$WG_CONFIG" > "$STATE_DIR/current-server.env"
+  cp "$STATE_DIR/current-server.env" "$TEST_TMPDIR/selection-before"
+  : > "$STATE_DIR/reselect-server.flag"
+  run env FAIL_KILLSWITCH=1 TEST_TMPDIR="$TEST_TMPDIR" bash ./proton-wg-up-safe.sh sonarr
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Restored the previous server selection for sonarr because this start failed before changing its tunnel"* ]]
+  [ "$(cat "$SERVER_MANAGER_LOG")" = select ]
+  cmp "$TEST_TMPDIR/selection-before" "$STATE_DIR/current-server.env"
+  [ -f "$STATE_DIR/reselect-server.flag" ]
+  [ ! -s "$WG_LOG" ]
+  run compgen -G "$STATE_DIR/current-server.env.previous.*"
+  [ "$status" -eq 1 ]
+}
+
+@test "a failure after keeping the tunnel keeps the selection that names it" {
+  write_pool_selector
+  printf 'SELECTED_WG_PROFILE=wg-live\nSELECTED_CONFIG=%s\n' "$WG_CONFIG" > "$STATE_DIR/current-server.env"
+  run env TEST_TMPDIR="$TEST_TMPDIR" bash ./proton-wg-up-safe.sh sonarr
+  [ "$status" -eq 0 ]
+  # A stale selection names another server while the tunnel still runs wg-live.
+  printf 'SELECTED_WG_PROFILE=wg-stale\nSELECTED_CONFIG=%s\n' "$TEST_TMPDIR/wg-next.conf" > "$STATE_DIR/current-server.env"
+  : > "$STATE_DIR/reselect-server.flag"
+  run env FAIL_OWNER_RULE=1 SELECT_PROFILE=wg-live SELECT_CONFIG="$WG_CONFIG" TEST_TMPDIR="$TEST_TMPDIR" \
+    bash ./proton-wg-up-safe.sh sonarr
+  [ "$status" -ne 0 ]
+  [ "$(grep -c '^up ' "$WG_LOG")" -eq 1 ]
+  grep -Fx 'SELECTED_WG_PROFILE=wg-live' "$STATE_DIR/current-server.env"
+  [[ "$output" != *"Restored the previous server selection"* ]]
+  run compgen -G "$STATE_DIR/current-server.env.previous.*"
+  [ "$status" -eq 1 ]
+}
+
+@test "a first start that fails before touching the tunnel leaves no selection behind" {
+  write_pool_selector
+  run env FAIL_KILLSWITCH=1 TEST_TMPDIR="$TEST_TMPDIR" bash ./proton-wg-up-safe.sh sonarr
+  [ "$status" -ne 0 ]
+  [ "$(cat "$SERVER_MANAGER_LOG")" = select ]
+  [ ! -e "$STATE_DIR/current-server.env" ]
+  [ ! -e "$STATE_DIR/reselect-server.flag" ]
+}
+
+@test "a start that replaces the tunnel keeps its new selection whether it succeeds or fails" {
+  write_pool_selector
+  printf 'SELECTED_WG_PROFILE=wg-live\nSELECTED_CONFIG=%s\n' "$WG_CONFIG" > "$STATE_DIR/current-server.env"
+  : > "$STATE_DIR/reselect-server.flag"
+  run env FAIL_WG_UP=1 TEST_TMPDIR="$TEST_TMPDIR" bash ./proton-wg-up-safe.sh sonarr
+  [ "$status" -eq 42 ]
+  grep -Fx 'SELECTED_WG_PROFILE=wg-next' "$STATE_DIR/current-server.env"
+  [ ! -e "$STATE_DIR/reselect-server.flag" ]
+  grep -q '^down ' "$WG_LOG"
+  : > "$STATE_DIR/reselect-server.flag"
+  run env TEST_TMPDIR="$TEST_TMPDIR" bash ./proton-wg-up-safe.sh sonarr
+  [ "$status" -eq 0 ]
+  grep -Fx 'SELECTED_WG_PROFILE=wg-next' "$STATE_DIR/current-server.env"
+  grep -F 'Endpoint = 198.51.100.20:51820' "$WG_RUNTIME_DIR/$WG_PROFILE.conf"
+  run compgen -G "$STATE_DIR/current-server.env.previous.*"
+  [ "$status" -eq 1 ]
+}

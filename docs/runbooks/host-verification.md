@@ -45,6 +45,8 @@ cat /etc/proton/instances/prowlarr/qbittorrent-port.env
 
 Verify each item in the [DNS policy](../architecture/host-routing-and-tunnels.md#dns-policy)
 checklist, including the DNS path during VPN up, VPN down, and reconnect events.
+The Docker fallback owner's exit DNSBL lookup uses only that instance's tunnel
+resolver; see the [screen's verify block](server-pool-selection.md#exit-ip-dnsbl-screen-docker-fallback-owner).
 
 ## Leak prevention
 
